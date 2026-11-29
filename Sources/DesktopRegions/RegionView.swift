@@ -37,6 +37,11 @@ final class RegionView: NSView {
     private var hoveredSlotIndex: Int?
     private var pendingMacGridFrame: NSRect?
     private var pointerTrackingArea: NSTrackingArea?
+    /// 非编辑模式下按住标题直接移动分区。
+    private var headerDrag: (start: NSPoint, frame: NSRect, moved: Bool)?
+    var onHeaderDragChanged: ((Bool) -> Void)?
+    /// 返回吸附对齐后的位置。
+    var alignDragFrame: ((NSRect) -> NSRect)?
 
     init(region: Region, rendersVisuals: Bool = true) {
         self.region = region
@@ -144,7 +149,15 @@ final class RegionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard editMode, let window else { return }
+        guard let window else { return }
+        if !editMode {
+            guard effectiveHeaderRect().contains(convert(event.locationInWindow, from: nil)) else { return }
+            let start = RegionGestureGeometry.globalPoint(
+                windowFrame: window.frame, eventLocationInWindow: event.locationInWindow)
+            headerDrag = (start, window.frame, false)
+            onHeaderDragChanged?(true)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         let headerRect = effectiveHeaderRect()
         if moreIndicatorRect(headerRect: headerRect).insetBy(dx: -8, dy: -7).contains(point) {
@@ -165,7 +178,24 @@ final class RegionView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard editMode,
+        if !editMode {
+            guard var drag = headerDrag, let window else { return }
+            let current = RegionGestureGeometry.globalPoint(
+                windowFrame: window.frame, eventLocationInWindow: event.locationInWindow)
+            let dx = current.x - drag.start.x
+            let dy = current.y - drag.start.y
+            // 忽略点击时的轻微抖动。
+            guard drag.moved || hypot(dx, dy) >= 4 else { return }
+            drag.moved = true
+            headerDrag = drag
+            var newFrame = RegionGestureGeometry.movedFrame(from: drag.frame, dx: dx, dy: dy)
+            // 按住 Option 临时自由摆放。
+            if !event.modifierFlags.contains(.option) { newFrame = alignDragFrame?(newFrame) ?? newFrame }
+            window.setFrame(newFrame, display: true)
+            onLiveFrameChanged?(newFrame)
+            return
+        }
+        guard
               let gesture,
               let dragStart,
               let frameAtDragStart,
@@ -213,7 +243,24 @@ final class RegionView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard editMode else { return }
+        if !editMode {
+            guard let drag = headerDrag else { return }
+            headerDrag = nil
+            if drag.moved, let window {
+                let pointer = RegionGestureGeometry.globalPoint(
+                    windowFrame: window.frame, eventLocationInWindow: event.locationInWindow)
+                let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? window.screen ?? NSScreen.main
+                var finalFrame = window.frame
+                if let visible = screen?.visibleFrame {
+                    finalFrame = RegionLayout.keepingHeaderReachable(finalFrame, region: region, inside: visible)
+                }
+                window.setFrame(finalFrame, display: true)
+                onLiveFrameChanged?(finalFrame)
+                onFrameChanged?(finalFrame)
+            }
+            onHeaderDragChanged?(false)
+            return
+        }
         let finalMacFrame = snapsToMacGrid ? pendingMacGridFrame : nil
         gesture = nil
         dragStart = nil

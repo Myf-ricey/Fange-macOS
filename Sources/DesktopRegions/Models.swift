@@ -299,6 +299,15 @@ enum MacDefaultGridPreferencePolicy {
         }
     }
 
+    /// 位置和收起状态不算网格尺寸变化。
+    static func changesGridSize(previous: Region, updated: Region) -> Bool {
+        previous.gridColumns != updated.gridColumns ||
+            previous.gridRows != updated.gridRows ||
+            previous.iconSpacing != updated.iconSpacing ||
+            previous.macGridBottomExtension != updated.macGridBottomExtension ||
+            previous.presentsOwnFiles != updated.presentsOwnFiles
+    }
+
     static func shouldExitPreservedGeometry(previous: Region, updated: Region) -> Bool {
         guard !updated.usesMacDefaultGrid,
               updated.preservesMacGridGeometry

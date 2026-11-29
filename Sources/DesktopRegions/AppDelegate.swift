@@ -36,6 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var globalDragPreviewMonitor: Any?
     private var localInteractionPriorityMonitor: Any?
     private var finderDragPreviewActive = false
+    private var fileDragTracker = FileDragTracker()
+    private var isDraggingFiles: Bool { fileDragTracker.isActive && NSEvent.pressedMouseButtons != 0 }
     private var draggedItemCandidatePaths = Set<String>()
     private var dragAvailabilityState = FinderDragAvailabilityState()
     private var pendingDragCleanupWorkItem: DispatchWorkItem?
@@ -160,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMode.toggle()
         finderDesktopMonitor.isEnabled = RegionInteractionPolicy(editMode: editMode).monitorsFinderDesktopPositions
         regionWindows.values.forEach { $0.setEditMode(editMode) }
+        updateOcclusion()
         if editMode {
             endFinderDragPreview()
         }
@@ -399,24 +402,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updated.allowsGridOverflow = true
         }
         let undoSnapshot = makeWorkspaceSnapshot()
-        let metrics = FinderDesktopGridMetrics.current()
-        let occupiedFrames = store.regions
-            .filter { $0.id != id }
-            .map { RegionLayout.visualCollisionFrame(for: $0, metrics: metrics) }
         updated.usesMacDefaultGrid = usesMacDefaultGrid
         if MacDefaultGridPreferencePolicy.shouldExitPreservedGeometry(previous: previous, updated: updated) {
             updated.preservesMacGridGeometry = false
         }
         normalizeBindings(in: &updated)
         if updated.usesMacDefaultGrid, !updated.presentsOwnFiles,
-           let screen = screen(containing: updated.frame) ?? NSScreen.main ?? NSScreen.screens.first {
-            updated.setFrame(RegionLayout.snappedMacGridFrame(
-                near: updated.frame,
-                region: updated,
-                visibleFrame: screen.visibleFrame,
-                metrics: metrics,
-                avoiding: occupiedFrames
-            ))
+           MacDefaultGridPreferencePolicy.changesGridSize(previous: previous, updated: updated) {
+            let size = RegionLayout.macGridFrameSize(for: updated)
+            updated.setFrame(NSRect(x: updated.frame.minX, y: updated.frame.maxY - size.height,
+                                    width: size.width, height: size.height))
         }
         store.update(updated)
         let presentationChanged = previous.hidesDesktopItems != updated.hidesDesktopItems ||
@@ -493,12 +488,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         repositionWorkItems.removeValue(forKey: id)
         lastRepositionDates.removeValue(forKey: id)
         store.remove(id: id)
+        updateOcclusion()
         recordUndoStep(title: "删除分区", snapshot: undoSnapshot)
         settingsWindow?.refresh()
         rebuildStatusMenu()
         refreshAvailableSlots()
         _ = synchronizeFilePresentation()
     }
+
+    func showRegionWindows() { rebuildRegionWindows() }
 
     private func rebuildRegionWindows() {
         let ids = Set(store.regions.map(\.id))
@@ -513,6 +511,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.setEditMode(editMode)
             } else {
                 let controller = RegionWindowController(region: region, editMode: editMode)
+                controller.onPresentationChanged = { [weak self] in self?.updateOcclusion() }
+                controller.isDraggingFiles = { [weak self] in self?.isDraggingFiles ?? false }
+                controller.alignDragFrame = { [weak self] id, frame in
+                    self?.alignedDragFrame(id: id, proposed: frame) ?? frame
+                }
                 controller.onSortChanged = { [weak self] id, options in
                     self?.mutateRegion(id: id, actionName: "修改文件排序") { $0.fileSort = options }
                 }
@@ -572,6 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controller.show()
             }
         }
+        updateOcclusion()
         _ = synchronizeFilePresentation()
         updateEditInteractionHitTesting(at: NSEvent.mouseLocation)
         refreshAvailableSlots()
@@ -613,7 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard store.region(id: regionID)?.isMapped == false else { return }
         desktopDropController.acceptsPoint = { [weak self] point in
             guard let self,
-                  RegionLayout.dropTargetRegion(at: point, in: self.store.regions) == nil,
+                  RegionLayout.dropTargetRegion(at: point, in: self.presentedRegions) == nil,
                   NSScreen.screens.contains(where: { $0.visibleFrame.contains(point) }) else { return false }
             let screen = NSScreen.screens.first!
             return !self.finderDesktopMonitor.currentItems.contains {
@@ -650,7 +654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func releaseBoundFilesToDesktop(_ urls: [URL], at point: NSPoint) -> Bool {
         let urls = uniqueDesktopURLs(urls)
         guard !urls.isEmpty, urls.allSatisfy(isDesktopURL),
-              RegionLayout.dropTargetRegion(at: point, in: store.regions) == nil,
+              RegionLayout.dropTargetRegion(at: point, in: presentedRegions) == nil,
               let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(point) }) else { return false }
         let paths = Set(urls.map(\.path))
         let ownedPaths = Set(store.regions.filter { !$0.isMapped }.flatMap { $0.itemBindings.map(\.path) })
@@ -717,7 +721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func loadAndApplyGlobalGridPreference() {
+    func loadAndApplyGlobalGridPreference() {
         let defaults = UserDefaults.standard
         let hasPersistedValue = defaults.object(forKey: PreferenceKey.usesMacDefaultGrid) != nil
         let persistedValue = hasPersistedValue
@@ -732,10 +736,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !hasPersistedValue {
             defaults.set(usesMacDefaultGrid, forKey: PreferenceKey.usesMacDefaultGrid)
         }
-        applyGlobalGridPreference(repositionBoundItems: false)
+        applyGlobalGridPreference(repositionBoundItems: false, snapsPositions: false)
     }
 
-    private func applyGlobalGridPreference(repositionBoundItems: Bool) {
+    private func applyGlobalGridPreference(repositionBoundItems: Bool, snapsPositions: Bool = true) {
         let metrics = FinderDesktopGridMetrics.current()
         let previousRegions = Dictionary(uniqueKeysWithValues: store.regions.map { ($0.id, $0) })
         var occupiedFrames: [NSRect] = []
@@ -745,7 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let updatedRegions = synchronizedRegions.map { storedRegion -> Region in
             var region = storedRegion
-            if usesMacDefaultGrid, !region.presentsOwnFiles,
+            if snapsPositions, usesMacDefaultGrid, !region.presentsOwnFiles,
                let screen = screen(containing: region.frame) ?? NSScreen.main ?? NSScreen.screens.first {
                 region.setFrame(RegionLayout.snappedMacGridFrame(
                     near: region.frame,
@@ -799,12 +803,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let copying = operation == .copy
         guard !urls.isEmpty, urls.allSatisfy(\.isFileURL), canChangeWorkspace(), let region = store.region(id: id),
               let screen = NSScreen.main ?? NSScreen.screens.first else { return false }
-        guard RegionLayout.dropTargetRegion(
+        guard let target = RegionLayout.dropTargetRegion(
             at: globalPoint,
-            in: store.regions
-        )?.id == id else { return false }
+            in: presentedRegions
+        ), target.id == id else { return false }
         if let folder {
-            guard !region.isCollapsed, region.ownsFileSurface else { return false }
+            guard !target.isCollapsed, region.ownsFileSurface else { return false }
             let path = folder.standardizedFileURL.path
             if region.isMapped {
                 guard folder.deletingLastPathComponent().standardizedFileURL.path ==
@@ -891,7 +895,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let globalPoint = globalPoint(forFinderPosition: item.position, screen: screen)
             guard let region = RegionLayout.dropTargetRegion(
                 at: globalPoint,
-                in: store.regions
+                in: presentedRegions
             ) else {
                 pathsToUnbind.insert(path)
                 continue
@@ -1027,12 +1031,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         localInteractionPriorityMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
         ) { [weak self] event in
+            self?.trackFileDrag(event.type)
             self?.updateEditInteractionHitTesting(at: NSEvent.mouseLocation)
             return event
         }
     }
 
     private func handleGlobalMouseEvent(_ event: NSEvent) {
+        trackFileDrag(event.type)
         switch event.type {
         case .mouseMoved:
             updateEditInteractionHitTesting(at: NSEvent.mouseLocation)
@@ -1078,7 +1084,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshAvailableSlots(excludingPaths: excludedPaths)
         let hoveredRegion = RegionLayout.dropTargetRegion(
             at: mousePoint,
-            in: store.regions
+            in: presentedRegions
         )
         for region in store.regions {
             let occupied = occupiedSlotIndices(in: region, excludingPaths: excludedPaths)
@@ -1157,7 +1163,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 iconSize: metrics.iconSize,
                 isOverControlWindow: isOverControlWindow
             )
+            $0.evaluateHover(draggingFiles: isDraggingFiles)
         }
+    }
+
+    private func trackFileDrag(_ type: NSEvent.EventType) {
+        let board = NSPasteboard(name: .drag)
+        switch type {
+        case .leftMouseDown: fileDragTracker.mouseDown(changeCount: board.changeCount)
+        case .leftMouseDragged:
+            guard !fileDragTracker.isActive else { return }
+            fileDragTracker.mouseDragged(changeCount: board.changeCount,
+                                         containsFiles: board.types?.contains(.fileURL) == true)
+        case .leftMouseUp: fileDragTracker.mouseUp()
+        default: break
+        }
+    }
+
+    private func updateOcclusion() {
+        let metrics = FinderDesktopGridMetrics.current()
+        let items = store.regions.compactMap { stored -> RegionOcclusionPolicy.Item? in
+            guard let controller = regionWindows[stored.id] else { return nil }
+            let region = controller.region
+            return RegionOcclusionPolicy.Item(
+                id: region.id,
+                frame: RegionLayout.visualCollisionFrame(for: region, metrics: metrics),
+                // 不能收起的分区一直显示，不让它盖掉别人。
+                isExpanded: region.allowsCollapse && !region.isCollapsed,
+                isPeeking: controller.isHoverPeeking,
+                order: controller.expandedOrder)
+        }
+        let covered = editMode ? [] : RegionOcclusionPolicy.coveredIDs(items)
+        for (id, controller) in regionWindows { controller.setCovered(covered.contains(id)) }
+    }
+
+    private func alignedDragFrame(id: UUID, proposed: NSRect) -> NSRect {
+        guard let region = store.region(id: id) else { return proposed }
+        let header = RegionLayout.globalHeaderRect(of: region, frame: proposed)
+        let center = NSPoint(x: header.midX, y: header.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main
+        else { return proposed }
+        let others = store.regions.filter { $0.id != id }.map { RegionLayout.globalHeaderRect(of: $0) }
+        let offset = RegionAlignment.offset(for: header, others: others, visible: screen.visibleFrame)
+        return proposed.offsetBy(dx: offset.x, dy: offset.y)
+    }
+
+    /// 拖放要按用户看到的状态判断。临时展开的分区排在最后，重叠时优先命中。
+    private var presentedRegions: [Region] {
+        var resting: [Region] = []
+        var peeking: [Region] = []
+        for region in store.regions {
+            if regionWindows[region.id]?.isCovered == true { continue }
+            if let controller = regionWindows[region.id], controller.isHoverPeeking {
+                peeking.append(controller.region)
+            } else {
+                resting.append(region)
+            }
+        }
+        return resting + peeking
     }
 
     private func refreshAvailableSlots(excludingPaths: Set<String> = []) {

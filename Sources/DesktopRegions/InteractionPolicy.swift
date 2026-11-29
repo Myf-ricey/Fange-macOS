@@ -99,6 +99,133 @@ struct RegionWindowLayerPolicy {
     }
 }
 
+/// 悬停临时展开的时序状态。只决定画面是否临时展开，不改动分区配置。
+struct HoverPeekState {
+    static let openDelay: TimeInterval = 0.25
+    static let closeDelay: TimeInterval = 0.4
+
+    private(set) var isPeeking = false
+    private var enteredAt: TimeInterval?
+    private var leftAt: TimeInterval?
+    private var blockedUntilExit = false
+
+    /// 停留计时或展开期间没有鼠标事件也要继续检查。
+    var needsTicking: Bool { isPeeking || enteredAt != nil }
+
+    mutating func update(
+        now: TimeInterval,
+        overHeader: Bool,
+        insideExpanded: Bool,
+        buttonDown: Bool,
+        holdOpen: Bool
+    ) {
+        if isPeeking {
+            if insideExpanded || buttonDown || holdOpen {
+                leftAt = nil
+                return
+            }
+            let start = leftAt ?? now
+            leftAt = start
+            if now - start >= Self.closeDelay { reset() }
+            return
+        }
+        if blockedUntilExit {
+            if !overHeader { blockedUntilExit = false }
+            return
+        }
+        guard overHeader, !buttonDown else {
+            enteredAt = nil
+            return
+        }
+        let start = enteredAt ?? now
+        enteredAt = start
+        if now - start >= Self.openDelay {
+            isPeeking = true
+            enteredAt = nil
+        }
+    }
+
+    mutating func reset(blockUntilExit: Bool = false) {
+        isPeeking = false
+        enteredAt = nil
+        leftAt = nil
+        blockedUntilExit = blockUntilExit
+    }
+}
+
+/// 判断本次按住鼠标期间是否开始拖动文件（桌面、访达或其他分区）。
+struct FileDragTracker {
+    private var baseline: Int?
+    private(set) var isActive = false
+
+    mutating func mouseDown(changeCount: Int) {
+        baseline = changeCount
+        isActive = false
+    }
+
+    /// 拖拽剪贴板在按下之后更新过，且内容是文件，才算拖文件。
+    mutating func mouseDragged(changeCount: Int, containsFiles: Bool) {
+        if let baseline, changeCount != baseline, containsFiles { isActive = true }
+    }
+
+    mutating func mouseUp() {
+        baseline = nil
+        isActive = false
+    }
+}
+
+/// 展开的分区优先显示，与它重叠的其他分区暂时隐藏。
+enum RegionOcclusionPolicy {
+    struct Item {
+        let id: UUID
+        let frame: NSRect
+        let isExpanded: Bool
+        let isPeeking: Bool
+        /// 越大表示越晚展开。
+        let order: Int
+    }
+
+    static func coveredIDs(_ items: [Item]) -> Set<UUID> {
+        var covered = Set<UUID>()
+        let owners = items.filter(\.isExpanded).sorted {
+            if $0.isPeeking != $1.isPeeking { return $0.isPeeking }
+            return $0.order > $1.order
+        }
+        var shown = Set<UUID>()
+        for owner in owners where !covered.contains(owner.id) {
+            shown.insert(owner.id)
+            // 仅边缘相接不算遮挡。
+            let area = owner.frame.insetBy(dx: 1, dy: 1)
+            for other in items where other.id != owner.id && !shown.contains(other.id)
+                && area.intersects(other.frame) {
+                covered.insert(other.id)
+            }
+        }
+        return covered
+    }
+}
+
+/// 拖动分区时按标题栏吸附到其他分区和屏幕边缘，只调整正在拖动的分区。
+enum RegionAlignment {
+    static let threshold: CGFloat = 16
+    static let gap: CGFloat = 12
+
+    static func offset(for header: NSRect, others: [NSRect], visible: NSRect) -> NSPoint {
+        var xs = [visible.minX + gap - header.minX, visible.maxX - gap - header.maxX]
+        var ys = [visible.maxY - gap - header.maxY, visible.minY + gap - header.minY]
+        for other in others {
+            xs += [other.minX - header.minX, other.maxX - header.maxX,
+                   other.maxX + gap - header.minX, other.minX - gap - header.maxX]
+            ys += [other.maxY - header.maxY,
+                   other.minY - gap - header.maxY, other.maxY + gap - header.minY]
+        }
+        func nearest(_ values: [CGFloat]) -> CGFloat {
+            values.filter { abs($0) <= threshold }.min { abs($0) < abs($1) } ?? 0
+        }
+        return NSPoint(x: nearest(xs), y: nearest(ys))
+    }
+}
+
 struct RegionInteractionSurfacePolicy {
     let editMode: Bool
 
