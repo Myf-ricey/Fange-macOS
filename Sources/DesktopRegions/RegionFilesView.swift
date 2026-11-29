@@ -201,6 +201,7 @@ final class RegionFilesView: NSView, NSDraggingSource, NSTextFieldDelegate, QLPr
     private var previewURLs: [URL] = []
     private weak var previewPanel: QLPreviewPanel?
     var isPreviewing: Bool { !previewURLs.isEmpty }
+    var isRenaming: Bool { renameField != nil }
     private var selectedURLs: [URL] { urls.filter { selectedPaths.contains($0.path) } }
     private var contextURL: URL?
     private var anchorIndex: Int?

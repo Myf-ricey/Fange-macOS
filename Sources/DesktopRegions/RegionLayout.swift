@@ -51,6 +51,28 @@ struct FinderDesktopGridMetrics: Equatable {
 }
 
 enum RegionLayout {
+    /// 标题栏在屏幕坐标中的位置。
+    static func globalHeaderRect(of region: Region, frame: NSRect? = nil) -> NSRect {
+        let frame = frame ?? region.frame
+        var local = region
+        local.setFrame(NSRect(origin: .zero, size: frame.size))
+        return headerRect(in: local.frame, region: local).offsetBy(dx: frame.minX, dy: frame.minY)
+    }
+
+    static func keepingHeaderReachable(_ frame: NSRect, region: Region, inside visible: NSRect) -> NSRect {
+        var local = region
+        local.setFrame(NSRect(origin: .zero, size: frame.size))
+        let header = headerRect(in: local.frame, region: local)
+            .offsetBy(dx: frame.minX, dy: frame.minY)
+        let grabWidth = min(80, header.width)
+        var result = frame
+        if header.maxY > visible.maxY { result.origin.y -= header.maxY - visible.maxY }
+        if header.minY < visible.minY { result.origin.y += visible.minY - header.minY }
+        if header.maxX < visible.minX + grabWidth { result.origin.x += visible.minX + grabWidth - header.maxX }
+        if header.minX > visible.maxX - grabWidth { result.origin.x -= header.minX - (visible.maxX - grabWidth) }
+        return result
+    }
+
     static func resizeHitRect(in bounds: NSRect) -> NSRect {
         NSRect(x: max(bounds.minX, bounds.maxX - 80), y: bounds.minY,
                width: min(80, bounds.width), height: min(80, bounds.height))

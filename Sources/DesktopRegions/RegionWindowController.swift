@@ -4,7 +4,27 @@
 import Cocoa
 
 final class RegionWindowController: NSWindowController, NSWindowDelegate {
+    /// 当前画面使用的分区；悬停临时展开时与保存的配置不同。
     private(set) var region: Region
+    private var modelRegion: Region
+    private var hoverPeek = HoverPeekState()
+    private var hoverTimer: Timer?
+    private var openMenuCount = 0
+    private var isDraggingHeader = false
+    private(set) var isCovered = false
+    private(set) var expandedOrder = 0
+    private static var expansionCounter = 0
+    /// 展开状态变化后，由上层重新计算遮挡。
+    var onPresentationChanged: (() -> Void)?
+    var alignDragFrame: ((UUID, NSRect) -> NSRect)? {
+        didSet {
+            interactionView.alignDragFrame = { [weak self] frame in
+                guard let self else { return frame }
+                return self.alignDragFrame?(self.region.id, frame) ?? frame
+            }
+        }
+    }
+    var isHoverPeeking: Bool { hoverPeek.isPeeking }
     private let regionView: RegionView
     private let interactionView: RegionView
     private let interactionWindow: RegionInteractionWindow
@@ -45,6 +65,7 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
     init(region: Region, editMode: Bool,
          appearanceLoader: @escaping (URL) -> RegionFileAppearance = RegionFileAppearance.load) {
         self.region = region
+        self.modelRegion = region
         self.filesView = RegionFilesView(frame: .zero, appearanceLoader: appearanceLoader)
         self.regionView = RegionView(region: region)
         self.interactionView = RegionView(region: region, rendersVisuals: false)
@@ -178,6 +199,12 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             self.onFrameChanged?(self.region.id, frame)
         }
+        interactionView.onHeaderDragChanged = { [weak self] active in
+            guard let self else { return }
+            self.isDraggingHeader = active
+            // 松手时鼠标还在标题上，收起状态下移开之前不弹开。
+            if !active, !self.hoverPeek.isPeeking { self.hoverPeek.reset(blockUntilExit: true) }
+        }
         interactionView.onLiveFrameChanged = { [weak self] frame in
             self?.showLiveFrame(frame)
         }
@@ -212,6 +239,10 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
         }
         updateBackdrop(for: region)
         setEditMode(editMode)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuDidBeginTracking),
+            name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(menuDidEndTracking),
+            name: NSMenu.didEndTrackingNotification, object: nil)
     }
 
     required init?(coder: NSCoder) {
@@ -219,6 +250,49 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func update(with updatedRegion: Region) {
+        let wasCollapsed = modelRegion.isCollapsed
+        if wasCollapsed && !updatedRegion.isCollapsed { markExpanded() }
+        modelRegion = updatedRegion
+        if !updatedRegion.isCollapsed || !updatedRegion.allowsCollapse {
+            hoverPeek.reset()
+        } else if !wasCollapsed {
+            // 刚点击收起时鼠标仍在标题上，移开之前不能立刻又展开。
+            hoverPeek.reset(blockUntilExit: true)
+        }
+        present(presentedRegion)
+        onPresentationChanged?()
+    }
+
+    private func markExpanded() {
+        Self.expansionCounter += 1
+        expandedOrder = Self.expansionCounter
+    }
+
+    func setCovered(_ covered: Bool) {
+        guard covered != isCovered else { return }
+        if covered, hoverPeek.isPeeking {
+            hoverPeek.reset()
+            present(presentedRegion)
+        }
+        isCovered = covered
+        if covered {
+            hoverPeek.reset()
+            stopHoverTimer()
+            filesView.clearSelection()
+            window?.orderOut(nil)
+            interactionWindow.orderOut(nil)
+        } else {
+            applyInteractionLayer()
+        }
+    }
+
+    private var presentedRegion: Region {
+        var presented = modelRegion
+        if hoverPeek.isPeeking { presented.isCollapsed = false }
+        return presented
+    }
+
+    private func present(_ updatedRegion: Region) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
@@ -244,8 +318,93 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
         interactionWindow.displayIfNeeded()
     }
 
+    /// 鼠标停在收起分区的标题上时临时展开，离开后收回。
+    /// 不走 mutateRegion，因此不会保存、写入撤销记录或重新吸附位置。
+    func evaluateHover(
+        at mousePoint: NSPoint = NSEvent.mouseLocation,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        buttonDown: Bool = NSEvent.pressedMouseButtons != 0,
+        draggingFiles: Bool = false,
+        isTopmost: ((NSPoint) -> Bool)? = nil
+    ) {
+        guard !isCovered, !currentEditMode, modelRegion.allowsCollapse, modelRegion.isCollapsed else {
+            stopHoverTimer()
+            return
+        }
+        let wasPeeking = hoverPeek.isPeeking
+        var expanded = modelRegion
+        expanded.isCollapsed = false
+        // 分区窗口只比桌面图标高一层，被其他应用盖住时不能触发。
+        let overHeader = !wasPeeking &&
+            RegionLayout.visualCollisionFrame(for: modelRegion).contains(mousePoint) &&
+            (isTopmost?(mousePoint) ?? (draggingFiles
+                ? !Self.isCoveredByAppWindow(at: mousePoint)
+                : isTopmostWindow(at: mousePoint)))
+        let insideExpanded = wasPeeking &&
+            RegionLayout.visualCollisionFrame(for: expanded).insetBy(dx: -12, dy: -12).contains(mousePoint)
+        hoverPeek.update(
+            now: now,
+            overHeader: overHeader,
+            insideExpanded: insideExpanded,
+            // 拖着文件时允许像弹簧文件夹一样展开，移开后照常收回。
+            buttonDown: buttonDown && !draggingFiles,
+            holdOpen: wasPeeking && (filesView.isRenaming || filesView.isPreviewing || openMenuCount > 0)
+        )
+        if hoverPeek.isPeeking != wasPeeking {
+            if hoverPeek.isPeeking { markExpanded() }
+            present(presentedRegion)
+            onPresentationChanged?()
+        }
+        if hoverPeek.needsTicking { startHoverTimer() } else { stopHoverTimer() }
+    }
+
+    private func isTopmostWindow(at point: NSPoint) -> Bool {
+        NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == interactionWindow.windowNumber
+    }
+
+    var isDraggingFiles: (() -> Bool)?
+
+    /// 拖拽图标本身位于最上层，拖文件时只检查是否被普通应用窗口盖住。
+    private static func isCoveredByAppWindow(at point: NSPoint) -> Bool {
+        guard let primaryHeight = NSScreen.screens.first?.frame.height,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        let flipped = CGPoint(x: point.x, y: primaryHeight - point.y)
+        return windows.contains { info in
+            guard (info[kCGWindowLayer as String] as? Int) == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let value = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: value) else { return false }
+            return bounds.contains(flipped)
+        }
+    }
+
+    private func startHoverTimer() {
+        guard hoverTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.evaluateHover(draggingFiles: self.isDraggingFiles?() ?? false)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hoverTimer = timer
+    }
+
+    private func stopHoverTimer() {
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+    }
+
+    @objc private func menuDidBeginTracking() { openMenuCount += 1 }
+    @objc private func menuDidEndTracking() { openMenuCount = max(0, openMenuCount - 1) }
+
     func setEditMode(_ enabled: Bool) {
         currentEditMode = enabled
+        if enabled, hoverPeek.needsTicking {
+            hoverPeek.reset()
+            stopHoverTimer()
+            present(presentedRegion)
+        }
+        if enabled { setCovered(false) }
         regionView.editMode = enabled
         interactionView.editMode = enabled
         window?.ignoresMouseEvents = true
@@ -255,6 +414,8 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func applyInteractionLayer() {
+        // 被遮挡期间的配置刷新不能把窗口重新显示出来。
+        guard !isCovered else { return }
         interactionWindow.level = RegionWindowLayerPolicy(editMode: currentEditMode)
             .interactionLevel(paintsContent: region.ownsFileSurface)
         interactionWindow.acceptsMouseMovedEvents = true
@@ -286,11 +447,12 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
         let bounds = NSRect(origin: .zero, size: region.frame.size)
         let header = RegionLayout.headerRect(in: bounds, region: region)
         collapseButton.frame = NSRect(x: header.minX + 7, y: header.midY - 12, width: 26, height: 24)
-        collapseButton.image = NSImage(systemSymbolName: region.isCollapsed ? "chevron.down" : "chevron.up",
-                                       accessibilityDescription: region.isCollapsed ? "展开分区" : "收起分区")
+        let collapseTitle = hoverPeek.isPeeking ? "固定展开" : (region.isCollapsed ? "展开分区" : "收起分区")
+        let collapseSymbol = hoverPeek.isPeeking ? "pin" : (region.isCollapsed ? "chevron.down" : "chevron.up")
+        collapseButton.image = NSImage(systemSymbolName: collapseSymbol, accessibilityDescription: collapseTitle)
         collapseButton.contentTintColor = NSColor(hex: region.titleColorHex)
         collapseButton.isHidden = !region.allowsCollapse
-        collapseButton.toolTip = region.isCollapsed ? "展开分区" : "收起分区"
+        collapseButton.toolTip = collapseTitle
         moreButton.frame = NSRect(x: header.maxX - 42, y: header.midY - 16, width: 40, height: 32)
         moreButton.contentTintColor = NSColor(hex: region.titleColorHex)
         moreButton.isHidden = !currentEditMode
@@ -371,10 +533,15 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
         isOverControlWindow: Bool
     ) {
         if !currentEditMode {
+            // 拖动中保持接收鼠标，不按拖动前的旧位置判断穿透。
+            if isDraggingHeader {
+                interactionWindow.ignoresMouseEvents = false
+                return
+            }
             let local = NSPoint(x: mousePoint.x - region.frame.minX, y: mousePoint.y - region.frame.minY)
             let bounds = NSRect(origin: .zero, size: region.frame.size)
             let header = RegionLayout.headerRect(in: bounds, region: region)
-            let ownsHeader = region.allowsCollapse && header.contains(local)
+            let ownsHeader = header.contains(local)
             let ownsBody = region.ownsFileSurface && !region.isCollapsed &&
                 RegionLayout.visualCollisionFrame(for: region).contains(mousePoint)
             interactionWindow.ignoresMouseEvents = isOverControlWindow || !(ownsHeader || ownsBody)
@@ -464,6 +631,7 @@ final class RegionWindowController: NSWindowController, NSWindowDelegate {
     }
 
     override func close() {
+        stopHoverTimer()
         NotificationCenter.default.removeObserver(self)
         interactionWindow.orderOut(nil)
         interactionWindow.close()
